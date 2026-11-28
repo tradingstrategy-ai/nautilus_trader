@@ -3165,20 +3165,33 @@ impl HyperliquidHttpClient {
 
         // Filter out incomplete bars where end_timestamp >= current time
         let now_ms = now.timestamp_millis() as u64;
+        let mut complete = 0usize;
+        let mut invalid = 0usize;
 
+        // A candle that cannot become a valid Bar (bad price or broken OHLC
+        // invariants, which Hyperliquid has served for delisted markets) is
+        // dropped with a warning; the rest of the request still completes.
         let mut bars: Vec<Bar> = candles
             .iter()
             .filter(|candle| candle.end_timestamp < now_ms)
             .enumerate()
             .filter_map(|(i, candle)| {
+                complete += 1;
                 candle_to_bar(candle, bar_type, price_precision, size_precision)
                     .map_err(|e| {
-                        log::error!("Failed to convert candle {i} to bar: {candle:?} error: {e}");
+                        invalid += 1;
+                        log::warn!("Dropped candle {i} for {bar_type}: {candle:?} error: {e}");
                         e
                     })
                     .ok()
             })
             .collect();
+
+        if invalid > 0 {
+            log::warn!(
+                "Dropped {invalid} of {complete} complete candles for {bar_type} that failed bar validation"
+            );
+        }
 
         // 0 means no limit
         if let Some(limit) = limit
@@ -3189,10 +3202,11 @@ impl HyperliquidHttpClient {
         }
 
         log::debug!(
-            "Received {} bars for {} (filtered {} incomplete)",
+            "Received {} bars for {} (filtered {} incomplete, {} invalid)",
             bars.len(),
             bar_type,
-            candles.len() - bars.len()
+            candles.len() - complete,
+            invalid
         );
         Ok(bars)
     }
