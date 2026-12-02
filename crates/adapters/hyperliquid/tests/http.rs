@@ -63,6 +63,7 @@ struct TestServerState {
     frontend_open_orders_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     order_status_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     clearinghouse_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    candle_snapshot_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     spot_fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -75,6 +76,7 @@ impl Default for TestServerState {
             frontend_open_orders_response: Arc::new(tokio::sync::Mutex::new(None)),
             order_status_response: Arc::new(tokio::sync::Mutex::new(None)),
             clearinghouse_response: Arc::new(tokio::sync::Mutex::new(None)),
+            candle_snapshot_response: Arc::new(tokio::sync::Mutex::new(None)),
             spot_fails: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -222,7 +224,12 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             let spot = load_json("http_spot_clearinghouse_state.json");
             Json(spot).into_response()
         }
-        "candleSnapshot" => Json(json!([
+        "candleSnapshot" => {
+            let custom = state.candle_snapshot_response.lock().await;
+            if let Some(candles) = custom.clone() {
+                return Json(candles).into_response();
+            }
+            Json(json!([
             {
                 "t": 1703875200000u64,
                 "T": 1703875260000u64,
@@ -236,7 +243,8 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                 "n": 50
             }
         ]))
-        .into_response(),
+        .into_response()
+        }
         _ => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -573,6 +581,50 @@ async fn test_request_bars_missing_cached_instrument_returns_bad_request_lookup_
         Error::BadRequest(ref message)
             if message == &InstrumentLookupError::not_found(instrument_id).to_string()
     ));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_drops_invalid_ohlc_candle_and_completes() {
+    // The middle candle has high < open, the shape Hyperliquid serves for the
+    // delisted HPOS/RLB 4h history. Bar::new used to panic the node on it.
+    let state = TestServerState::default();
+    *state.candle_snapshot_response.lock().await = Some(json!([
+        {
+            "t": 1683720000000u64, "T": 1683734399999u64, "s": "BTC", "i": "4h",
+            "o": "27000.0", "c": "27050.0", "h": "27100.0", "l": "26950.0", "v": "10.5", "n": 50
+        },
+        {
+            "t": 1683734400000u64, "T": 1683748799999u64, "s": "BTC", "i": "4h",
+            "o": "27000.0", "c": "26950.0", "h": "26990.0", "l": "26900.0", "v": "3.0", "n": 7
+        },
+        {
+            "t": 1683748800000u64, "T": 1683763199999u64, "s": "BTC", "i": "4h",
+            "o": "26950.0", "c": "27020.0", "h": "27040.0", "l": "26940.0", "v": "8.25", "n": 31
+        }
+    ]));
+
+    let addr = start_mock_server(state).await;
+    let client = create_domain_client(&addr);
+    cache_btc_instrument(&client);
+    let bar_type = BarType::from("BTC-USD-PERP.HYPERLIQUID-4-HOUR-LAST-EXTERNAL");
+    let start = chrono::DateTime::from_timestamp_millis(1683720000000).unwrap();
+
+    let bars = client
+        .request_bars(bar_type, Some(start), None, None)
+        .await
+        .expect("a malformed candle must not fail or panic the whole request");
+
+    let starts: Vec<u64> = bars.iter().map(|bar| bar.ts_event.as_u64()).collect();
+    assert_eq!(
+        starts,
+        vec![1_683_720_000_000_000_000, 1_683_748_800_000_000_000],
+        "only the invalid middle candle is dropped",
+    );
+    assert!(
+        bars.iter()
+            .all(|bar| bar.high >= bar.open && bar.low <= bar.close)
+    );
 }
 
 #[rstest]

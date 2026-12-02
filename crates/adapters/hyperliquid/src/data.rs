@@ -1941,6 +1941,19 @@ pub(crate) fn funding_entry_to_update(
     FundingRateUpdate::new(instrument_id, rate, Some(60), None, ts, ts)
 }
 
+/// Converts a Hyperliquid REST candle into a [`Bar`].
+///
+/// Hyperliquid's `candleSnapshot` has served candles that break the OHLC
+/// invariants (for example `high < open` in the delisted HPOS and RLB 4h
+/// history). [`Bar::new`] panics on such input, and a panic inside a bar
+/// request kills the whole node, so this uses [`Bar::new_checked`] and returns
+/// an error naming the bar type, candle start time and prices. Callers log the
+/// error and drop the candle.
+///
+/// # Errors
+///
+/// Returns an error if a price or the volume cannot be parsed at the
+/// instrument precision, or if the candle violates the OHLC invariants.
 pub(crate) fn candle_to_bar(
     candle: &HyperliquidCandle,
     bar_type: BarType,
@@ -1961,9 +1974,16 @@ pub(crate) fn candle_to_bar(
     let volume = Quantity::from_decimal_dp(candle.volume, size_precision)
         .map_err(|e| anyhow::anyhow!("invalid volume: {e}"))?;
 
-    Ok(Bar::new(
-        bar_type, open, high, low, close, volume, ts_event, ts_init,
-    ))
+    Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid OHLC candle for {bar_type} at t={}ms (o={} h={} l={} c={}): {e}",
+            candle.timestamp,
+            candle.open,
+            candle.high,
+            candle.low,
+            candle.close,
+        )
+    })
 }
 
 /// Request bars from HTTP API.
@@ -2839,5 +2859,73 @@ mod tests {
 
         let ts: Vec<u64> = filtered.iter().map(|t| t.ts_event.as_u64()).collect();
         assert_eq!(ts, vec![2000, 3000]);
+    }
+
+    fn hl_candle(open: Decimal, high: Decimal, low: Decimal, close: Decimal) -> HyperliquidCandle {
+        HyperliquidCandle {
+            timestamp: 1_683_748_800_000,
+            end_timestamp: 1_683_763_199_999,
+            open,
+            high,
+            low,
+            close,
+            volume: dec!(1000),
+            num_trades: Some(3),
+        }
+    }
+
+    #[rstest]
+    fn test_candle_to_bar_valid_candle_converts() {
+        let bar_type = BarType::from("HPOS-USD-PERP.HYPERLIQUID-4-HOUR-LAST-EXTERNAL");
+        let candle = hl_candle(
+            dec!(0.000158),
+            dec!(0.000160),
+            dec!(0.000150),
+            dec!(0.000155),
+        );
+
+        let bar = candle_to_bar(&candle, bar_type, 6, 0).unwrap();
+
+        assert_eq!(bar.open, Price::from("0.000158"));
+        assert_eq!(bar.high, Price::from("0.000160"));
+        assert_eq!(bar.ts_event, UnixNanos::from(1_683_748_800_000_000_000));
+    }
+
+    #[rstest]
+    fn test_candle_to_bar_high_below_open_returns_error_instead_of_panicking() {
+        // Real HPOS 4h candle served by Hyperliquid for 2023-05-21 00:00 UTC
+        // (high < open). The same request panicked the ichi-vault paper node.
+        let bar_type = BarType::from("HPOS-USD-PERP.HYPERLIQUID-4-HOUR-LAST-EXTERNAL");
+        let mut candle = hl_candle(
+            dec!(0.00276),
+            dec!(0.002757),
+            dec!(0.001145),
+            dec!(0.001775),
+        );
+        candle.timestamp = 1_684_627_200_000;
+        candle.end_timestamp = 1_684_641_599_999;
+
+        let err = candle_to_bar(&candle, bar_type, 6, 0)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("high >= open"), "{err}");
+        assert!(
+            err.contains("HPOS-USD-PERP.HYPERLIQUID-4-HOUR-LAST-EXTERNAL"),
+            "{err}"
+        );
+        assert!(err.contains("t=1684627200000ms"), "{err}");
+    }
+
+    #[rstest]
+    fn test_candle_to_bar_low_above_close_returns_error() {
+        let bar_type = BarType::from("RLB-USD-PERP.HYPERLIQUID-4-HOUR-LAST-EXTERNAL");
+        let candle = hl_candle(dec!(0.20), dec!(0.22), dec!(0.19), dec!(0.18));
+
+        let err = candle_to_bar(&candle, bar_type, 6, 0)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("low <= close"), "{err}");
     }
 }

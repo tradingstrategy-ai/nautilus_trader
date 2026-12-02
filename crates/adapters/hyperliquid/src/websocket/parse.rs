@@ -293,9 +293,16 @@ pub fn parse_ws_candle(
 
     let ts_event = millis_to_nanos(candle.t)?;
 
-    Ok(Bar::new(
-        *bar_type, open, high, low, close, volume, ts_event, ts_init,
-    ))
+    // Checked constructor: a malformed venue candle (e.g. high < open) must be
+    // rejected with an error the handler logs, never panic the node.
+    Bar::new_checked(*bar_type, open, high, low, close, volume, ts_event, ts_init).with_context(
+        || {
+            format!(
+                "invalid OHLC candle for {bar_type} at t={}ms (o={} h={} l={} c={})",
+                candle.t, candle.o, candle.h, candle.l, candle.c,
+            )
+        },
+    )
 }
 
 /// Parses a WebSocket order update message into an [`OrderStatusReport`].
@@ -1121,5 +1128,50 @@ mod tests {
         .unwrap();
 
         assert_eq!(open_interest.open_interest, expected);
+    }
+
+    #[rstest]
+    fn test_parse_ws_candle_high_below_open_returns_error_instead_of_panicking() {
+        let instrument = create_test_instrument();
+        let bar_type = BarType::from_str("BTC-PERP.HYPERLIQUID-4-HOUR-LAST-EXTERNAL").unwrap();
+        let candle = CandleData {
+            t: 1_683_748_800_000,
+            close_time: 1_683_763_199_999,
+            s: Ustr::from("BTC"),
+            i: Ustr::from("4h"),
+            o: dec!(27000.00),
+            c: dec!(26950.00),
+            h: dec!(26990.00),
+            l: dec!(26900.00),
+            v: dec!(1.000),
+            n: 3,
+        };
+
+        let err =
+            parse_ws_candle(&candle, &instrument, &bar_type, UnixNanos::default()).unwrap_err();
+
+        assert!(format!("{err:#}").contains("high >= open"), "{err:#}");
+    }
+
+    #[rstest]
+    fn test_parse_ws_candle_valid_candle_converts() {
+        let instrument = create_test_instrument();
+        let bar_type = BarType::from_str("BTC-PERP.HYPERLIQUID-4-HOUR-LAST-EXTERNAL").unwrap();
+        let candle = CandleData {
+            t: 1_683_748_800_000,
+            close_time: 1_683_763_199_999,
+            s: Ustr::from("BTC"),
+            i: Ustr::from("4h"),
+            o: dec!(27000.00),
+            c: dec!(26950.00),
+            h: dec!(27010.00),
+            l: dec!(26900.00),
+            v: dec!(1.000),
+            n: 3,
+        };
+
+        let bar = parse_ws_candle(&candle, &instrument, &bar_type, UnixNanos::default()).unwrap();
+
+        assert_eq!(bar.high, Price::from("27010.00"));
     }
 }
